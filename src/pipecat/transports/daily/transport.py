@@ -605,6 +605,9 @@ class DailyTransportClient(EventHandler):
         Returns:
             An error description, or None on success.
         """
+        if not self._client:
+            return None
+
         if not self._joined:
             self._join_message_queue.append(frame)
             return None
