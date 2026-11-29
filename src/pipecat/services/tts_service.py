@@ -1066,6 +1066,11 @@ class TTSService(AIService):
         # must resume here to prevent a permanent deadlock.
         await self._maybe_resume_frame_processing()
 
+        # Release the pause here too: a mid-TTFB interruption produces no audio,
+        # so the `BotStoppedSpeakingFrame` that would normally resume us never
+        # arrives.
+        await self._maybe_resume_frame_processing()
+
     async def _maybe_pause_frame_processing(self):
         """Hold incoming frames until the audio for this turn has been played.
 
