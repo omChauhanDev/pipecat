@@ -312,9 +312,17 @@ class WebsocketClientInputTransport(BaseInputTransport):
         if isinstance(frame, InputAudioRawFrame) and self._params.audio_in_enabled:
             await self.push_audio_frame(frame)
         elif isinstance(frame, InputTransportMessageFrame):
-            await self.broadcast_frame(InputTransportMessageFrame, message=frame.message)
+            await self._push_transport_message(frame)
         else:
             await self.push_frame(frame)
+
+    async def _push_transport_message(self, frame: InputTransportMessageFrame):
+        """Hand a message from the server to the pipeline, in both directions.
+
+        Args:
+            frame: The message, as the serializer deserialized it.
+        """
+        await self.broadcast_frame(InputTransportMessageFrame, message=frame.message)
 
 
 class WebsocketClientOutputTransport(BaseOutputTransport):
@@ -359,7 +367,8 @@ class WebsocketClientOutputTransport(BaseOutputTransport):
         """
         await super().setup(setup)
 
-        self._send_interval = (self.audio_chunk_size / self.sample_rate) / 2
+        bytes_per_second = self.sample_rate * self._params.audio_out_channels * 2
+        self._send_interval = self.audio_chunk_size / bytes_per_second
 
         await self._session.setup(setup.task_manager)
 
@@ -449,7 +458,8 @@ class WebsocketClientOutputTransport(BaseOutputTransport):
         """Write a frame to the WebSocket after serialization.
 
         Returns:
-            Whether the frame was sent.
+            Whether the transport took the frame. A serializer that emits no
+            payload has still taken it; see :meth:`FrameSerializer.serialize`.
         """
         if self._session.is_closing or not self._session.is_connected:
             return False
@@ -460,9 +470,8 @@ class WebsocketClientOutputTransport(BaseOutputTransport):
         payload = await self._params.serializer.serialize(frame)
         if payload:
             await self._session.send(payload)
-            return True
 
-        return False
+        return True
 
     async def _write_audio_sleep(self):
         """Simulate audio playback timing with sleep delays."""

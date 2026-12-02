@@ -13,16 +13,21 @@ Pipecat Flows determines conversation structure at runtime, supporting function
 calling, action execution, and seamless transitions between conversation states.
 """
 
+from .config import FlowConfig
 from .exceptions import (
     ActionError,
     FlowError,
     FlowInitializationError,
+    FlowProblem,
+    FlowReferenceError,
     FlowTransitionError,
     InvalidFunctionError,
 )
+from .flow import Flow
 from .manager import FlowManager
 from .types import (
     NO_RESPONSE,
+    TRANSITION_IN_YAML,
     ActionConfig,
     ConsolidatedFunctionResult,
     ContextStrategy,
@@ -34,6 +39,7 @@ from .types import (
     FlowsFunctionSchema,
     LegacyFunctionHandler,
     NodeConfig,
+    NodeEntered,
     ZeroArgFunctionHandler,
     flows_direct_function,
     flows_tool_options,
@@ -48,6 +54,9 @@ from .types import (
 __all__ = [
     # Flow Manager
     "FlowManager",
+    # Declarative config
+    "FlowConfig",
+    "Flow",
     # Types
     "ActionConfig",
     "ContextStrategy",
@@ -57,16 +66,20 @@ __all__ = [
     "FlowResult",
     "ConsolidatedFunctionResult",
     "NO_RESPONSE",
+    "TRANSITION_IN_YAML",
     "FlowsFunctionSchema",
     "LegacyFunctionHandler",
     "FlowsDirectFunction",
     "NodeConfig",
+    "NodeEntered",
     "ZeroArgFunctionHandler",
     "flows_tool_options",
     "flows_direct_function",
     # Exceptions
     "FlowError",
     "FlowInitializationError",
+    "FlowProblem",
+    "FlowReferenceError",
     "FlowTransitionError",
     "InvalidFunctionError",
     "ActionError",

@@ -42,7 +42,7 @@ from pipecat.utils.security.allowed_origins import default_allowed_origins, is_o
 
 try:
     from fastapi import WebSocket
-    from starlette.websockets import WebSocketState
+    from starlette.websockets import WebSocketDisconnect, WebSocketState
 except ModuleNotFoundError as e:
     logger.error(f"Exception: {e}")
     logger.error(
@@ -200,7 +200,11 @@ class FastAPIWebsocketClient:
         if self._leave_counter > 0:
             return
 
-        if self.is_connected and not self.is_closing:
+        if (
+            self.is_connected
+            and not self.is_closing
+            and self._websocket.application_state != WebSocketState.DISCONNECTED
+        ):
             self._closing = True
             self._close_task = asyncio.create_task(self._websocket.close(), name="fastapi-ws-close")
             self._close_task.add_done_callback(self._on_close_done)
@@ -215,14 +219,24 @@ class FastAPIWebsocketClient:
         """Log the outcome of the WebSocket close task.
 
         Runs whether the close completed within ``ws_close_timeout`` or
-        afterwards, so an error raised by a slow close is still surfaced.
+        afterwards, so an error raised by a slow close is still surfaced. A
+        ``WebSocketDisconnect`` means the peer had already gone (the ASGI server
+        raised an ``OSError`` on the close send), so it is expected and logged at
+        DEBUG.
         """
         try:
             task.result()
         except asyncio.CancelledError:
             pass
+        except WebSocketDisconnect as e:
+            logger.debug(
+                f"{self} peer already disconnected while closing the websocket: "
+                f"{e.__class__.__name__} (code={e.code})"
+            )
         except Exception as e:
-            logger.error(f"{self} exception while closing the websocket: {e}")
+            logger.error(
+                f"{self} exception while closing the websocket: {e.__class__.__name__} ({e})"
+            )
 
     async def trigger_client_disconnected(self):
         """Trigger the client disconnected callback."""
@@ -453,7 +467,8 @@ class FastAPIWebsocketOutputTransport(BaseOutputTransport):
         """
         await super().setup(setup)
 
-        self._send_interval = (self.audio_chunk_size / self.sample_rate) / 2
+        bytes_per_second = self.sample_rate * self._params.audio_out_channels * 2
+        self._send_interval = self.audio_chunk_size / bytes_per_second
 
         await self._client.setup(setup)
 
@@ -560,7 +575,8 @@ class FastAPIWebsocketOutputTransport(BaseOutputTransport):
         """Serialize and send a frame through the WebSocket.
 
         Returns:
-            Whether the frame was sent.
+            Whether the transport took the frame. A serializer that emits no
+            payload has still taken it; see :meth:`FrameSerializer.serialize`.
         """
         if self._client.is_closing or not self._client.is_connected:
             return False
@@ -568,7 +584,7 @@ class FastAPIWebsocketOutputTransport(BaseOutputTransport):
         if not self._params.serializer:
             return False
 
-        success = False
+        success = True
         try:
             payload = await self._params.serializer.serialize(frame)
             if payload:
@@ -588,8 +604,6 @@ class FastAPIWebsocketOutputTransport(BaseOutputTransport):
                     return True
 
                 await self._client.send(payload)
-
-                success = True
         except Exception as e:
             logger.error(f"{self} exception sending data: {e.__class__.__name__} ({e})")
             success = False
