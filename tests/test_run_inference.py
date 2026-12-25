@@ -7,7 +7,15 @@
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from google.genai.types import Candidate, Content, FinishReason, GenerateContentResponse, Part
+from google.genai.types import (
+    Candidate,
+    Content,
+    FinishReason,
+    FunctionCallingConfigMode,
+    GenerateContentResponse,
+    Part,
+    ToolConfig,
+)
 from openai import NotGiven
 from openai._types import NOT_GIVEN as OPENAI_NOT_GIVEN
 
@@ -742,6 +750,67 @@ async def test_google_run_inference_system_instruction_none_unchanged():
     call_kwargs = client.aio.models.generate_content.call_args.kwargs
     config = call_kwargs["config"]
     assert config.system_instruction == "Original system"
+
+
+@pytest.mark.asyncio
+async def test_google_run_inference_uses_context_tool_choice_without_constructor_fallback():
+    """run_inference honors context tool_choice and ignores constructor tool_config."""
+    client = AsyncMock()
+    service = _google_service(
+        client,
+        api_key="test-key",
+        settings=GoogleLLMService.Settings(model="gemini-2.0-flash"),
+        tool_config={"function_calling_config": {"mode": "ANY"}},
+    )
+
+    mock_response = MagicMock()
+    mock_response.candidates = [MagicMock()]
+    mock_response.candidates[0].content = MagicMock()
+    mock_response.candidates[0].content.parts = [Part(text="Summary")]
+    client.aio.models.generate_content = AsyncMock(return_value=mock_response)
+
+    # Summarization-like context without tools or tool_choice must NOT inherit constructor tool_config
+    context_no_tools = LLMContext(messages=[{"role": "user", "content": "Summarize"}])
+    await service.run_inference(context_no_tools)
+    config_no_tools = client.aio.models.generate_content.call_args.kwargs["config"]
+    assert config_no_tools.tool_config is None
+
+    # Context with explicit tool_choice forwards its ToolConfig
+    context_with_choice = LLMContext(
+        messages=[{"role": "user", "content": "Call tool"}], tool_choice="required"
+    )
+    await service.run_inference(context_with_choice)
+    config_with_choice = client.aio.models.generate_content.call_args.kwargs["config"]
+    assert isinstance(config_with_choice.tool_config, ToolConfig)
+    assert (
+        config_with_choice.tool_config.function_calling_config.mode == FunctionCallingConfigMode.ANY
+    )
+
+
+@pytest.mark.asyncio
+async def test_google_stream_content_tool_config_precedence():
+    """_stream_content prefers context tool_config over constructor tool_config fallback."""
+    client = AsyncMock()
+    ctor_tool_config = {"function_calling_config": {"mode": "NONE"}}
+    service = _google_service(
+        client,
+        api_key="test-key",
+        settings=GoogleLLMService.Settings(model="gemini-2.0-flash"),
+        tool_config=ctor_tool_config,
+    )
+    client.aio.models.generate_content_stream = AsyncMock(return_value=AsyncMock())
+
+    # Without context tool_choice, constructor tool_config is used as fallback
+    await service._stream_content(LLMContext(messages=[{"role": "user", "content": "Hi"}]))
+    fallback_cfg = client.aio.models.generate_content_stream.call_args.kwargs["config"]
+    assert fallback_cfg.tool_config.function_calling_config.mode == FunctionCallingConfigMode.NONE
+
+    # With context tool_choice, context overrides constructor tool_config
+    await service._stream_content(
+        LLMContext(messages=[{"role": "user", "content": "Hi"}], tool_choice="auto")
+    )
+    ctx_cfg = client.aio.models.generate_content_stream.call_args.kwargs["config"]
+    assert ctx_cfg.tool_config.function_calling_config.mode == FunctionCallingConfigMode.AUTO
 
 
 @pytest.mark.asyncio

@@ -61,6 +61,8 @@ class GeminiLiveLLMAdapter(GeminiLLMAdapter):
             "list[Any] | NotGiven",
             self._realtime_session_tools(context.tools, service_tools) or NOT_GIVEN,
         )
+        # Gemini Live does not support tool_config
+        params["tool_config"] = None
         return params
 
     def _from_universal_context_messages(

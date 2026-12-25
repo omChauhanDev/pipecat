@@ -79,7 +79,14 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from anthropic import NOT_GIVEN as ANTHROPIC_NOT_GIVEN
-from google.genai.types import Content, FunctionCall, FunctionResponse, Part
+from google.genai.types import (
+    Content,
+    FunctionCall,
+    FunctionCallingConfigMode,
+    FunctionResponse,
+    Part,
+    ToolConfig,
+)
 from openai._types import NotGiven as OpenAINotGiven
 
 from pipecat.adapters.llm.base_llm_adapter import LLMContextConversionError
@@ -1270,6 +1277,35 @@ class TestGeminiGetLLMInvocationParams(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(len(params["messages"]), 3)
         self.assertEqual(params["messages"][-1].parts[0].text, "How are you?")
+
+    async def test_tool_choice_converted_to_tool_config(self):
+        """Standard tool_choice values convert cleanly to Gemini ToolConfig."""
+        messages: list[LLMStandardMessage] = [{"role": "user", "content": "Weather?"}]
+
+        for choice, expected_mode, expected_names in [
+            ("auto", FunctionCallingConfigMode.AUTO, None),
+            ("required", FunctionCallingConfigMode.ANY, None),
+            ("none", FunctionCallingConfigMode.NONE, None),
+            (
+                {"type": "function", "function": {"name": "get_weather"}},
+                FunctionCallingConfigMode.ANY,
+                ["get_weather"],
+            ),
+        ]:
+            context = LLMContext(messages=messages, tool_choice=choice)
+            params = await self.adapter.get_llm_invocation_params(context)
+            tool_config = params.get("tool_config")
+            self.assertIsInstance(tool_config, ToolConfig)
+            assert tool_config is not None and tool_config.function_calling_config is not None
+            self.assertEqual(tool_config.function_calling_config.mode, expected_mode)
+            self.assertEqual(
+                tool_config.function_calling_config.allowed_function_names, expected_names
+            )
+
+        for empty_choice in [None, {}]:
+            context = LLMContext(messages=messages, tool_choice=empty_choice)  # type: ignore[arg-type]
+            params = await self.adapter.get_llm_invocation_params(context)
+            self.assertIsNone(params.get("tool_config"))
 
 
 class TestGeminiLiveGetLLMInvocationParams(unittest.IsolatedAsyncioTestCase):

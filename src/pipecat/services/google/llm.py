@@ -71,6 +71,7 @@ try:
         GenerateContentResponse,
         HttpOptions,
         SafetySetting,
+        ToolConfig,
     )
 
     # Temporary hack to be able to process Nano Banana returned images.
@@ -398,10 +399,13 @@ class GoogleLLMService(LLMService[GeminiLLMAdapter]):
         messages = params["messages"]
         system = params["system_instruction"]
         tools = params["tools"]
+        tool_config = params.get("tool_config")
 
         # Build generation config using the same method as streaming
         generation_params = self._build_generation_params(
-            system_instruction=system, tools=tools if tools else None
+            system_instruction=system,
+            tools=tools if tools else None,
+            tool_config=tool_config,
         )
 
         # Override max_output_tokens if provided
@@ -445,7 +449,7 @@ class GoogleLLMService(LLMService[GeminiLLMAdapter]):
         self,
         system_instruction: str | None = None,
         tools: list | None = None,
-        tool_config: dict[str, Any] | None = None,
+        tool_config: ToolConfig | dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Build generation parameters for Google AI API.
 
@@ -598,8 +602,8 @@ class GoogleLLMService(LLMService[GeminiLLMAdapter]):
             tools = params["tools"]
         elif self._tools:
             tools = self._tools
-        tool_config = None
-        if self._tool_config:
+        tool_config = params.get("tool_config")
+        if tool_config is None and self._tool_config:
             tool_config = self._tool_config
 
         # Build generation parameters

@@ -9,7 +9,7 @@
 import base64
 import json
 from dataclasses import dataclass, field
-from typing import Any, TypedDict, cast
+from typing import Any, NotRequired, TypedDict, cast
 from urllib.parse import urlsplit
 
 from loguru import logger
@@ -20,13 +20,25 @@ from pipecat.adapters.llm.schemas.tools_schema import AdapterType, ToolsSchema
 from pipecat.processors.aggregators.llm_context import (
     LLMContext,
     LLMContextMessage,
+    LLMContextToolChoice,
     LLMSpecificMessage,
     LLMStandardMessage,
     NotGiven,
 )
+from pipecat.utils.types import is_given
 
 try:
-    from google.genai.types import Blob, Content, FileData, FunctionCall, FunctionResponse, Part
+    from google.genai.types import (
+        Blob,
+        Content,
+        FileData,
+        FunctionCall,
+        FunctionCallingConfig,
+        FunctionCallingConfigMode,
+        FunctionResponse,
+        Part,
+        ToolConfig,
+    )
 except ModuleNotFoundError as e:
     logger.error(f"Exception: {e}")
     logger.error('In order to use Google AI, you need to `uv add "pipecat-ai[google]"`.')
@@ -39,6 +51,7 @@ class GeminiLLMInvocationParams(TypedDict):
     system_instruction: str | None
     messages: list[Content]
     tools: list[Any] | NotGiven
+    tool_config: NotRequired[ToolConfig | None]
 
 
 def gemini_function_declarations(
@@ -256,7 +269,43 @@ class GeminiLLMAdapter(BaseLLMAdapter[GeminiLLMInvocationParams]):
             "messages": converted.messages,
             # NOTE: LLMContext's tools are guaranteed to be a ToolsSchema (or NOT_GIVEN)
             "tools": cast("list[Any] | NotGiven", self.from_standard_tools(context.tools)),
+            "tool_config": self._from_standard_tool_choice(context.tool_choice),
         }
+
+    def _from_standard_tool_choice(
+        self, tool_choice: LLMContextToolChoice | NotGiven
+    ) -> ToolConfig | None:
+        """Convert standard ``tool_choice`` to Gemini's ``ToolConfig`` format.
+
+        Args:
+            tool_choice: The tool choice from the universal LLM context.
+
+        Returns:
+            ``ToolConfig`` for Gemini's API, or ``None`` if not applicable.
+        """
+        if not is_given(tool_choice) or tool_choice is None:
+            return None
+        if isinstance(tool_choice, str):
+            mode_map = {
+                "auto": FunctionCallingConfigMode.AUTO,
+                "required": FunctionCallingConfigMode.ANY,
+                "none": FunctionCallingConfigMode.NONE,
+            }
+            mode = mode_map.get(tool_choice)
+            if mode:
+                return ToolConfig(function_calling_config=FunctionCallingConfig(mode=mode))
+            return None
+        if isinstance(tool_choice, dict):
+            func = tool_choice.get("function")
+            func_name = func.get("name") if isinstance(func, dict) else None
+            if func_name:
+                return ToolConfig(
+                    function_calling_config=FunctionCallingConfig(
+                        mode=FunctionCallingConfigMode.ANY,
+                        allowed_function_names=[func_name],
+                    )
+                )
+        return None
 
     def to_provider_tools_format(self, tools_schema: ToolsSchema) -> list[dict[str, Any]]:
         """Convert tool schemas to Gemini's function-calling format.
