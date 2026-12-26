@@ -7,17 +7,27 @@
 """Tests for the WebSocket client transport."""
 
 import asyncio
+import contextlib
+from collections.abc import AsyncIterator
 from unittest.mock import AsyncMock
 
 import pytest
+import websockets
 
 import pipecat.transports.websocket.client as websocket_client
+from pipecat.frames.frames import Frame, OutputAudioRawFrame, TextFrame
+from pipecat.serializers.base_serializer import FrameSerializer
 from pipecat.transports.websocket.client import (
     WebsocketClientCallbacks,
     WebsocketClientParams,
     WebsocketClientSession,
+    WebsocketClientTransport,
 )
 from pipecat.utils.asyncio.task_manager import TaskManager
+from tests.frame_processor_helpers import frame_processor_setup
+from tests.websocket_transport_helpers import PacingClock
+
+CLIENT_MODULE = "pipecat.transports.websocket.client"
 
 
 class _FakeWebsocket:
@@ -95,3 +105,85 @@ async def test_the_websocket_outlives_the_first_transport_to_disconnect(monkeypa
 
     await session.disconnect()
     assert opened[0].closed
+
+
+class _CoalescingSerializer(FrameSerializer):
+    """Emits one coalesced payload every third frame, buffering the two before it."""
+
+    def __init__(self):
+        super().__init__()
+        self.seen = 0
+
+    async def serialize(self, frame: Frame) -> list[str | bytes]:
+        """Emit the accumulated block on every third audio frame."""
+        if not isinstance(frame, OutputAudioRawFrame):
+            return []
+        self.seen += 1
+        if self.seen % 3:
+            return []
+        return [frame.audio * 3]
+
+    async def deserialize(self, data: str | bytes) -> list[Frame]:
+        """Unused; only the output transport is exercised here."""
+        return []
+
+
+@contextlib.asynccontextmanager
+async def _server() -> AsyncIterator[tuple[str, list]]:
+    """A local WebSocket server, its URI and the messages it receives.
+
+    Leaving the block waits for the server's handlers, so the messages are all in.
+    """
+    received = []
+
+    async def handler(connection):
+        async for message in connection:
+            received.append(message)
+
+    async with websockets.serve(handler, "localhost", 0) as server:
+        port = server.sockets[0].getsockname()[1]
+        yield f"ws://localhost:{port}", received
+
+
+async def _connected_output(uri: str, params: WebsocketClientParams):
+    """An output transport set up for 16 kHz audio, which connects it to ``uri``."""
+    output = WebsocketClientTransport(uri=uri, params=params).output()
+    await output.setup(frame_processor_setup(TaskManager(), audio_out_sample_rate=16000))
+    return output
+
+
+@pytest.mark.asyncio
+async def test_every_frame_is_paced_when_payloads_are_coalesced():
+    """Tests for issue #5592.
+
+    A serializer that buffers audio across calls emits no payload on most of
+    them. Those frames have still been written, so pacing follows the frames
+    taken rather than the payloads that go out.
+    """
+    params = WebsocketClientParams(serializer=_CoalescingSerializer(), audio_out_enabled=True)
+    frame = OutputAudioRawFrame(audio=b"\x00" * 320, sample_rate=16000, num_channels=1)
+
+    async with _server() as (uri, received):
+        output = await _connected_output(uri, params)
+        interval = output.audio_chunk_size / (16000 * 2)
+        with PacingClock().patching(CLIENT_MODULE) as clock:
+            written = [await output.write_frame(frame) for _ in range(9)]
+        await output.cleanup()
+
+    assert written == [True] * 9
+    assert len(received) == 3
+    assert clock.sleeps == [0] + [pytest.approx(interval)] * 8
+
+
+@pytest.mark.asyncio
+async def test_every_payload_of_a_list_is_sent_in_order():
+    serializer = _CoalescingSerializer()
+    serializer.serialize = AsyncMock(return_value=["first", b"second"])
+    params = WebsocketClientParams(serializer=serializer)
+
+    async with _server() as (uri, received):
+        output = await _connected_output(uri, params)
+        assert await output.write_frame(TextFrame("hello"))
+        await output.cleanup()
+
+    assert received == ["first", b"second"]

@@ -8,7 +8,7 @@
 
 import unicodedata
 
-from pipecat.utils.text.markup_utils import strip_complete_markup
+from pipecat.utils.text.markup_utils import markup_end, strip_complete_markup
 
 
 def strip_trailing_punctuation(text: str) -> str:
@@ -146,18 +146,53 @@ def has_alnum(text: str) -> bool:
     return bool(alnum_only(text))
 
 
+def advance_by_chars(text: str, start_pos: int, n: int) -> int:
+    """Return the position in *text* after advancing past *n* characters.
+
+    Tags (as :func:`~pipecat.utils.text.markup_utils.markup_end` defines them)
+    are crossed without counting against the budget, so
+    the span returned includes any tag met on the way. Everything else counts,
+    punctuation and spaces included.
+
+    This keeps a cursor in step with one walking the same content written without
+    the tags: both move over the same characters, so neither reaches past what the
+    other has. Where the budget is a count of letters and digits instead, use
+    :func:`advance_by_alnums`.
+
+    Args:
+        text: The source text to scan.
+        start_pos: Starting position in *text*.
+        n: Number of characters to consume.
+
+    Returns:
+        New position in *text* after consuming *n* characters.
+    """
+    pos = start_pos
+    count = 0
+    while pos < len(text) and count < n:
+        end = markup_end(text, pos)
+        if end is not None:
+            pos = end
+        else:
+            count += 1
+            pos += 1
+    return pos
+
+
 def advance_by_alnums(text: str, start_pos: int, n: int) -> int:
     """Return the position in *text* after advancing past *n* alphanumeric chars.
 
     Moves through the text one character at a time, counting only alphanumeric
-    characters. XML/HTML tags (``<...>``) are skipped entirely — their content
+    characters. Tags (as :func:`~pipecat.utils.text.markup_utils.markup_end`
+    defines them) are skipped entirely — their content
     is not counted against the budget, so the returned span includes the full tag.
     Other non-alphanumeric characters (spaces, punctuation) are also passed over
     without decrementing the budget.
 
     After the *n* alnum chars are consumed, advances further past any immediately
-    following punctuation (e.g. the ``,`` in ``"questions,"`` or the ``.`` in
-    ``"done."``), stopping before the next space, alnum char, or XML tag.
+    following punctuation or tags (e.g. the ``,`` in ``"questions,"`` or the
+    ``</card>.`` in ``"4111</card>."``), stopping before the next space or alnum
+    char.
 
     Args:
         text: The source text to scan.
@@ -165,14 +200,14 @@ def advance_by_alnums(text: str, start_pos: int, n: int) -> int:
         n: Number of alphanumeric characters to consume.
 
     Returns:
-        New position in *text* after consuming *n* alnum chars and trailing punctuation.
+        New position in *text* after consuming *n* alnum chars and what follows them.
     """
     pos = start_pos
     count = 0
     while pos < len(text) and count < n:
-        if text[pos] == "<":
-            end = text.find(">", pos)
-            pos = end + 1 if end != -1 else pos + 1
+        end = markup_end(text, pos)
+        if end is not None:
+            pos = end
         elif text[pos].isalnum():
             count += 1
             pos += 1
@@ -180,8 +215,17 @@ def advance_by_alnums(text: str, start_pos: int, n: int) -> int:
             pos += 1
 
     while pos < len(text):
-        if text[pos] == "<":
+        end = markup_end(text, pos)
+        if end is None and markup_end(text, pos, fragment=True) is not None:
+            # A tag not closed yet is left for the next word.
             break
+        if end is not None:
+            # A tag goes with the word it touches, so with none consumed it is
+            # left for the next word.
+            if not count:
+                break
+            pos = end
+            continue
         if text[pos].isalnum() or text[pos].isspace():
             break
         pos += 1

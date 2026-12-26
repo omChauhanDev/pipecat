@@ -12,12 +12,11 @@ from dotenv import load_dotenv
 from loguru import logger
 
 from pipecat.audio.vad.silero import SileroVADAnalyzer
-from pipecat.evals.transport import EvalTransportParams
 from pipecat.frames.frames import LLMRunFrame
 from pipecat.observers.startup_timing_observer import StartupTimingObserver
 from pipecat.observers.user_bot_latency_observer import UserBotLatencyObserver
 from pipecat.pipeline.pipeline import Pipeline
-from pipecat.pipeline.worker import PipelineParams, PipelineWorker, ProcessorUnusablePolicy
+from pipecat.pipeline.worker import PipelineWorker, ProcessorUnusablePolicy
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.aggregators.llm_response_universal import (
     LLMContextAggregatorPair,
@@ -29,9 +28,8 @@ from pipecat.services.cartesia.tts import CartesiaTTSService
 from pipecat.services.deepgram.stt import DeepgramSTTService
 from pipecat.services.llm_service import FunctionCallParams
 from pipecat.services.openai.llm import OpenAILLMService
-from pipecat.transports.base_transport import BaseTransport, TransportParams
-from pipecat.transports.daily.transport import DailyParams
-from pipecat.transports.websocket.fastapi import FastAPIWebsocketParams
+from pipecat.transports.base_transport import BaseTransport
+from pipecat.turns.user_turn_strategies import FilterIncompleteUserTurnStrategies
 from pipecat.workers.runner import WorkerRunner
 
 load_dotenv(override=True)
@@ -58,28 +56,6 @@ async def get_restaurant_recommendation(params: FunctionCallParams, location: st
     await params.result_callback({"name": "The Golden Dragon"})
 
 
-# We use lambdas to defer transport parameter creation until the transport
-# type is selected at runtime.
-transport_params = {
-    "eval": lambda: EvalTransportParams(
-        audio_in_enabled=True,
-        audio_out_enabled=True,
-    ),
-    "daily": lambda: DailyParams(
-        audio_in_enabled=True,
-        audio_out_enabled=True,
-    ),
-    "twilio": lambda: FastAPIWebsocketParams(
-        audio_in_enabled=True,
-        audio_out_enabled=True,
-    ),
-    "webrtc": lambda: TransportParams(
-        audio_in_enabled=True,
-        audio_out_enabled=True,
-    ),
-}
-
-
 async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
     logger.info("Starting bot")
 
@@ -102,7 +78,10 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
     context = LLMContext(tools=[get_current_weather, get_restaurant_recommendation])
     user_aggregator, assistant_aggregator = LLMContextAggregatorPair(
         context,
-        user_params=LLMUserAggregatorParams(vad_analyzer=SileroVADAnalyzer()),
+        user_params=LLMUserAggregatorParams(
+            vad_analyzer=SileroVADAnalyzer(),
+            user_turn_strategies=FilterIncompleteUserTurnStrategies(),
+        ),
     )
 
     pipeline = Pipeline(
@@ -122,10 +101,6 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
 
     worker = PipelineWorker(
         pipeline,
-        params=PipelineParams(
-            enable_metrics=True,
-            enable_usage_metrics=True,
-        ),
         idle_timeout_secs=runner_args.pipeline_idle_timeout_secs,
         observers=[latency_observer, startup_observer],
         processor_unusable_policy=ProcessorUnusablePolicy.END,
@@ -145,9 +120,21 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
 
     @startup_observer.event_handler("on_startup_timing_report")
     async def on_startup_timing_report(observer, report):
+        # Getting ready runs concurrently, so the longest piece of work is what
+        # the phase cost. The StartFrame then reaches processors one at a time,
+        # so what each spends on it adds up.
         logger.info(f"Total startup: {report.total_duration_secs:.3f}s")
+
+        # Every processor is set up, so listing them all gives the pipeline it
+        # ran against, which is what the phase totals below are spread over.
+        logger.info(f"  Setup (concurrent): {report.setup_phase_secs:.3f}s")
         for timing in report.processor_timings:
-            logger.info(f"  {timing.processor_name}: {timing.duration_secs:.3f}s")
+            logger.info(f"    {timing.processor_name}: {timing.setup_duration_secs:.3f}s")
+
+        logger.info(f"  Start (sequential): {report.start_phase_secs:.3f}s")
+        for timing in report.processor_timings:
+            if timing.start_duration_secs >= 0.001:
+                logger.info(f"    {timing.processor_name}: {timing.start_duration_secs:.3f}s")
 
     @startup_observer.event_handler("on_transport_timing_report")
     async def on_transport_timing_report(observer, report):
@@ -171,8 +158,12 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
 
     @latency_observer.event_handler("on_latency_breakdown")
     async def on_latency_breakdown(observer, breakdown):
-        for event in breakdown.chronological_events():
-            logger.info(f"  {event}")
+        # Each line is one part of the turn, in the order it happened, and the
+        # lines sum to the latency `UserBotLatencyObserver` reports through
+        # `on_latency_measured`. A `config:` owner means the time is governed
+        # by a setting rather than by how fast a service answered.
+        for line in breakdown.turn_contribution_lines():
+            logger.info(f"  {line}")
 
     @transport.event_handler("on_client_connected")
     async def on_client_connected(transport, client):
@@ -193,7 +184,7 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
 
 async def bot(runner_args: RunnerArguments):
     """Main bot entry point compatible with Pipecat Cloud."""
-    transport = await create_transport(runner_args, transport_params)
+    transport = await create_transport(runner_args)
     await run_bot(transport, runner_args)
 
 
