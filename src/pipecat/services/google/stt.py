@@ -15,7 +15,6 @@ import asyncio
 import json
 import os
 import time
-import warnings
 from dataclasses import dataclass, field
 
 from pipecat.utils.tracing.service_decorators import traced_stt
@@ -24,7 +23,7 @@ from pipecat.utils.tracing.service_decorators import traced_stt
 os.environ["GRPC_ENABLE_FORK_SUPPORT"] = "false"
 
 from collections.abc import AsyncGenerator
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 from loguru import logger
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -41,7 +40,7 @@ from pipecat.services.settings import STTSettings
 from pipecat.services.stt_latency import GOOGLE_TTFS_P99
 from pipecat.services.stt_service import STTService
 from pipecat.transcriptions.language import Language, resolve_language
-from pipecat.utils.deprecation import deprecated
+from pipecat.utils.deprecation import deprecated, warn_deprecated
 from pipecat.utils.time import time_now_iso8601
 from pipecat.utils.types import NOT_GIVEN, NotGiven, assert_given, is_given
 
@@ -356,6 +355,7 @@ def language_to_google_stt_language(language: Language) -> str:
         Language.VI_VN: "vi-VN",
         # Xhosa
         Language.XH: "xh-ZA",
+        Language.XH_ZA: "xh-ZA",
         # Zulu
         Language.ZU: "zu-ZA",
         Language.ZU_ZA: "zu-ZA",
@@ -468,6 +468,14 @@ class GoogleSTTSettings(STTSettings):
             service. The telephony model rejects adaptation and transcribes
             without it; support otherwise varies by model and language — see
             https://cloud.google.com/speech-to-text/v2/docs/speech-to-text-supported-languages
+
+        denoiser_config: Background-noise removal, as a ``DenoiserConfig``
+            message or an equivalent dict::
+
+                denoiser_config={"denoise_audio": True}
+
+            Only the Chirp 3 models denoise; see
+            https://cloud.google.com/speech-to-text/docs/models/chirp-3
     """
 
     languages: list[Language] | NotGiven = field(default_factory=lambda: NOT_GIVEN)
@@ -482,6 +490,9 @@ class GoogleSTTSettings(STTSettings):
     enable_interim_results: bool | NotGiven = field(default_factory=lambda: NOT_GIVEN)
     enable_voice_activity_events: bool | NotGiven = field(default_factory=lambda: NOT_GIVEN)
     adaptation: dict[str, Any] | cloud_speech.SpeechAdaptation | None | NotGiven = field(
+        default_factory=lambda: NOT_GIVEN
+    )
+    denoiser_config: dict[str, Any] | cloud_speech.DenoiserConfig | None | NotGiven = field(
         default_factory=lambda: NOT_GIVEN
     )
 
@@ -500,6 +511,7 @@ class GoogleSTTService(STTService):
     Raises:
         ValueError: If neither credentials nor credentials_path is provided.
         ValueError: If project ID is not found in credentials.
+        ValueError: If encoding is not a Google audio encoding name.
     """
 
     Settings = GoogleSTTSettings
@@ -584,6 +596,7 @@ class GoogleSTTService(STTService):
         credentials_path: str | None = None,
         location: str = "global",
         sample_rate: int | None = None,
+        encoding: Literal["LINEAR16", "MULAW", "ALAW"] | str = "LINEAR16",
         params: InputParams | None = None,
         settings: Settings | None = None,
         ttfs_p99_latency: float | None = GOOGLE_TTFS_P99,
@@ -596,6 +609,10 @@ class GoogleSTTService(STTService):
             credentials_path: Path to service account credentials JSON file.
             location: Google Cloud location (e.g., "global", "us-central1").
             sample_rate: Audio sample rate in Hertz.
+            encoding: Encoding of the input audio, as named by Google's
+                ``ExplicitDecodingConfig.AudioEncoding`` (e.g. ``"MULAW"``,
+                ``"ALAW"``). The audio frames must already be in this encoding.
+                Defaults to ``"LINEAR16"``.
             params: Configuration parameters for the service.
 
                 .. deprecated:: 0.0.105
@@ -624,6 +641,7 @@ class GoogleSTTService(STTService):
             enable_interim_results=True,
             enable_voice_activity_events=False,
             adaptation=None,
+            denoiser_config=None,
         )
 
         # 2. No direct init arg overrides
@@ -667,6 +685,11 @@ class GoogleSTTService(STTService):
             **kwargs,
         )
 
+        try:
+            self._encoding = cloud_speech.ExplicitDecodingConfig.AudioEncoding[encoding]
+        except KeyError:
+            raise ValueError(f"Unsupported Google STT audio encoding: {encoding!r}") from None
+
         self._location = location
         self._stream = None
         self._config = None
@@ -696,7 +719,7 @@ class GoogleSTTService(STTService):
             self._project_id = json_account_info.get("project_id")
             creds = service_account.Credentials.from_service_account_info(json_account_info)
         elif credentials_path:
-            with open(credentials_path) as f:
+            with open(credentials_path, encoding="utf-8") as f:
                 json_account_info = json.load(f)
                 self._project_id = json_account_info.get("project_id")
             creds = service_account.Credentials.from_service_account_file(credentials_path)
@@ -766,12 +789,26 @@ class GoogleSTTService(STTService):
         # Already a message: normalizing on the way in leaves nothing to convert.
         return _normalize_speech_adaptation(adaptation)
 
-    async def _reconnect_if_needed(self):
-        """Reconnect the stream if it's currently active."""
-        if self._streaming_task:
-            logger.debug("Reconnecting stream due to configuration changes")
-            await self._disconnect()
-            await self._connect()
+    def _get_denoiser_config(self) -> cloud_speech.DenoiserConfig | None:
+        """Build the DenoiserConfig message from settings."""
+        denoiser_config = self._settings.denoiser_config
+        if not is_given(denoiser_config) or denoiser_config is None:
+            return None
+        if isinstance(denoiser_config, cloud_speech.DenoiserConfig):
+            return denoiser_config
+        return cloud_speech.DenoiserConfig(denoiser_config)
+
+    async def _do_reconnect(self):
+        """Disconnect and reconnect the recognition stream.
+
+        Called by ``STTService._reconnect()`` inside the reconnecting guard.
+        Reconnecting a stream that is already gone would leave a streaming task
+        running past teardown.
+        """
+        if not self._streaming_task:
+            return
+        await self._disconnect()
+        await self._connect()
 
     @deprecated(
         "`GoogleSTTService.set_languages` is deprecated since 0.0.104 and will be removed in "
@@ -790,13 +827,14 @@ class GoogleSTTService(STTService):
         logger.debug(f"Switching STT languages to: {languages}")
         await self._update_settings(self.Settings(languages=list(languages)))
 
-    async def _update_settings(self, delta: Settings) -> dict[str, Any]:
+    async def _update_settings(self, delta: STTSettings) -> dict[str, Any]:
         """Apply settings delta and reconnect if anything changed.
 
         Handles ``language`` from base ``set_language`` by converting it to
         ``languages``. Emits a deprecation warning if ``language_codes`` is
         used. All other fields (model, boolean flags) are applied directly.
-        Reconnects the stream on any change.
+        Any change reconnects the stream, waiting for the end of the user's
+        turn if one is in progress.
 
         Args:
             delta: A settings delta.
@@ -804,22 +842,23 @@ class GoogleSTTService(STTService):
         Returns:
             Dict mapping changed field names to their previous values.
         """
+        if not isinstance(delta, self.Settings):
+            delta = self.Settings.from_mapping(delta.given_fields())
+
         # If base set_language sent a Language value, convert to languages list
-        if is_given(delta.language):
+        if is_given(delta.language) and delta.language is not None:
             delta.languages = [cast(Language, delta.language)]
             # Clear language so the base class doesn't try to store it
             delta.language = NOT_GIVEN
 
         # Warn on deprecated language_codes usage
         if is_given(delta.language_codes):
-            with warnings.catch_warnings():
-                warnings.simplefilter("always")
-                warnings.warn(
-                    "self.Settings.language_codes is deprecated. "
-                    "Use self.Settings.languages (List[Language]) instead.",
-                    DeprecationWarning,
-                    stacklevel=2,
-                )
+            warn_deprecated(
+                "`GoogleSTTService.Settings.language_codes` is deprecated since 0.0.104 and "
+                "will be removed in 2.0.0. Use `GoogleSTTService.Settings.languages` "
+                "(`list[Language]`) instead.",
+                stacklevel=2,
+            )
 
         if is_given(delta.adaptation) and delta.adaptation is not None:
             delta.adaptation = _normalize_speech_adaptation(delta.adaptation)
@@ -827,7 +866,7 @@ class GoogleSTTService(STTService):
         changed = await super()._update_settings(delta)
 
         if changed:
-            await self._reconnect_if_needed()
+            await self._request_reconnect()
 
         return changed
 
@@ -947,13 +986,17 @@ class GoogleSTTService(STTService):
         self._stream_start_time = int(time.time() * 1000)
         self._new_stream = True
 
+        # A settings change applies before the reconnect that carries it, so
+        # results still arriving from this stream are labelled with its own codes.
+        self._stream_language_codes = self._get_language_codes()
+
         recognition_config = cloud_speech.RecognitionConfig(
             explicit_decoding_config=cloud_speech.ExplicitDecodingConfig(
-                encoding=cloud_speech.ExplicitDecodingConfig.AudioEncoding.LINEAR16,
+                encoding=self._encoding,
                 sample_rate_hertz=self.sample_rate,
                 audio_channel_count=1,
             ),
-            language_codes=self._get_language_codes(),
+            language_codes=self._stream_language_codes,
             model=self._settings.model,
             features=cloud_speech.RecognitionFeatures(
                 enable_automatic_punctuation=self._settings.enable_automatic_punctuation,
@@ -964,6 +1007,10 @@ class GoogleSTTService(STTService):
                 enable_word_confidence=self._settings.enable_word_confidence,
             ),
         )
+
+        denoiser_config = self._get_denoiser_config()
+        if denoiser_config is not None:
+            recognition_config.denoiser_config = denoiser_config
 
         speech_adaptation = self._get_speech_adaptation()
         if speech_adaptation is not None:
@@ -1092,11 +1139,6 @@ class GoogleSTTService(STTService):
         """Process streaming recognition responses."""
         try:
             async for response in streaming_recognize:
-                # Check streaming limit
-                if (int(time.time() * 1000) - self._stream_start_time) > self.STREAMING_LIMIT:
-                    logger.debug("Stream timeout reached in response processing")
-                    break
-
                 if not response.results:
                     continue
 
@@ -1109,7 +1151,7 @@ class GoogleSTTService(STTService):
                         continue
 
                     # Google's language codes are the values Language is built from.
-                    primary_language = cast(Language, self._get_language_codes()[0])
+                    primary_language = cast(Language, self._stream_language_codes[0])
 
                     if result.is_final:
                         self._last_transcript_was_final = True

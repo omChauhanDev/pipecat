@@ -50,16 +50,23 @@ def language_to_rime_language(language: Language) -> str:
         language: The pipecat Language enum value.
 
     Returns:
-        Three-letter language code used by Rime (e.g., 'eng' for English).
+        Language code used by Rime (e.g., 'eng' for English). Rime accepts both
+        ISO 639-2/3 and ISO 639-1 codes, so a region-qualified language falls
+        back to its two-letter base code.
     """
     LANGUAGE_MAP = {
+        Language.AR: "ara",
         Language.DE: "ger",
-        Language.FR: "fra",
         Language.EN: "eng",
         Language.ES: "spa",
+        Language.FR: "fra",
         Language.HI: "hin",
+        Language.IT: "ita",
+        Language.JA: "jpn",
+        Language.NL: "nld",
+        Language.PT: "por",
     }
-    return resolve_language(language, LANGUAGE_MAP, use_base_code=False)
+    return resolve_language(language, LANGUAGE_MAP)
 
 
 @dataclass
@@ -78,7 +85,7 @@ class RimeTTSSettings(TTSSettings):
         repetition_penalty: Token repetition penalty for Coda requests (1.0-2.0).
         temperature: Sampling temperature for Coda requests (0.0-1.0).
         top_p: Cumulative probability threshold for Coda requests (0.0-1.0).
-        timeScaleFactor: Audio playback speed factor for Coda requests.
+        timeScaleFactor: Audio playback speed factor, accepted by Coda and Mist v3.
             Values above 1.0 slow down the audio; values below 1.0 speed it up.
     """
 
@@ -285,7 +292,9 @@ class RimeTTSService(WebsocketTTSService):
         #    to use an LLMTextProcessor and/or a text_transformer to identify
         #    and insert these tags for the purpose of the TTS service alone.
         self._text_aggregator = SkipTagsAggregator(
-            [("spell(", ")")], aggregation_type=self._text_aggregation_mode
+            [("spell(", ")")],
+            aggregation_type=self._text_aggregation_mode,
+            language=self._text_aggregator.language,
         )
 
         # Store service configuration
@@ -296,8 +305,6 @@ class RimeTTSService(WebsocketTTSService):
         self._receive_task = None
         self._cumulative_time = 0  # Accumulates time across messages
         self._extra_msg_fields = {}  # Extra fields for next message
-        self._audio_remainder = b""  # Held-back byte of a sample split across chunks
-        self._audio_remainder_context_id = None
 
     def can_generate_metrics(self) -> bool:
         """Check if this service can generate processing metrics.
@@ -338,6 +345,8 @@ class RimeTTSService(WebsocketTTSService):
             params["segment"] = self._settings.segment
         if self._settings.speedAlpha is not None:
             params["speedAlpha"] = self._settings.speedAlpha
+        if self._settings.timeScaleFactor is not None:
+            params["timeScaleFactor"] = self._settings.timeScaleFactor
 
         if self._settings.model == "coda":
             if self._settings.repetition_penalty is not None:
@@ -346,8 +355,6 @@ class RimeTTSService(WebsocketTTSService):
                 params["temperature"] = self._settings.temperature
             if self._settings.top_p is not None:
                 params["top_p"] = self._settings.top_p
-            if self._settings.timeScaleFactor is not None:
-                params["timeScaleFactor"] = self._settings.timeScaleFactor
         else:  # mistv2/mist
             if self._settings.reduceLatency is not None:
                 params["reduceLatency"] = self._settings.reduceLatency
@@ -381,14 +388,16 @@ class RimeTTSService(WebsocketTTSService):
         https://docs.rime.ai/api-reference/custom-pronunciation
         """
         self._extra_msg_fields["phonemizeBetweenBrackets"] = True
-        return text.replace(word, f"{phoneme}")
+        return text.replace(word, f"{{{phoneme}}}")
 
     def INLINE_SPEED(self, text: str, speed: float) -> str:
         """Convenience method to support inline speeds."""
         if not self._extra_msg_fields:
             self._extra_msg_fields = {}
-        speed_vals = self._extra_msg_fields.get("inlineSpeedAlpha", "").split(",")
-        self._extra_msg_fields["inlineSpeedAlpha"] = ",".join(speed_vals + [str(speed)])
+        existing = self._extra_msg_fields.get("inlineSpeedAlpha")
+        self._extra_msg_fields["inlineSpeedAlpha"] = (
+            f"{existing},{speed}" if existing else str(speed)
+        )
         return f"[{text}]"
 
     async def _update_settings(self, delta: TTSSettings) -> dict[str, Any]:
@@ -437,8 +446,8 @@ class RimeTTSService(WebsocketTTSService):
 
         await self._connect_websocket()
 
-        if self._websocket and not self._receive_task:
-            self._receive_task = self.create_task(self._receive_task_handler(self._report_error))
+        if self._websocket:
+            self._start_receive_task()
 
     async def _disconnect(self):
         """Close websocket connection and clean up tasks."""
@@ -460,8 +469,6 @@ class RimeTTSService(WebsocketTTSService):
             params = "&".join(f"{k}={v}" for k, v in ws_params.items() if v is not None)
             url = f"{self._url}?{params}"
             headers = {"Authorization": f"Bearer {self._api_key}"}
-            self._audio_remainder = b""
-            self._audio_remainder_context_id = None
             self._websocket = await self._websocket_connect(url, additional_headers=headers)
 
             await self._call_event_handler("on_connected")
@@ -480,7 +487,6 @@ class RimeTTSService(WebsocketTTSService):
         except Exception as e:
             await self.push_error(error_msg=f"Error disconnecting: {e}", exception=e)
         finally:
-            await self.remove_active_audio_context()
             self._websocket = None
             await self._call_event_handler("on_disconnected")
 
@@ -548,21 +554,6 @@ class RimeTTSService(WebsocketTTSService):
         logger.trace(f"{self}: flushing audio")
         await self._get_websocket().send(json.dumps({"operation": "flush"}))
 
-    def _sample_aligned_audio(self, context_id: str, audio: bytes) -> bytes:
-        """Return whole 16-bit samples, holding back any dangling byte.
-
-        Rime chops its PCM stream at arbitrary byte boundaries, so a chunk may
-        end mid-sample. The dangling byte is held back and prepended to the
-        context's next chunk so emitted frames always contain whole samples.
-        """
-        if self._audio_remainder_context_id != context_id:
-            self._audio_remainder = b""
-            self._audio_remainder_context_id = context_id
-        audio = self._audio_remainder + audio
-        aligned = len(audio) - (len(audio) % 2)
-        self._audio_remainder = audio[aligned:]
-        return audio[:aligned]
-
     async def _receive_messages(self):
         """Process incoming websocket messages."""
         async for message in self._get_websocket():
@@ -574,11 +565,8 @@ class RimeTTSService(WebsocketTTSService):
             context_id = msg["contextId"]
             if msg["type"] == "chunk":
                 # Process audio chunk
-                audio = self._sample_aligned_audio(context_id, base64.b64decode(msg["data"]))
-                if not audio:
-                    continue
                 frame = TTSAudioRawFrame(
-                    audio=audio,
+                    audio=base64.b64decode(msg["data"]),
                     sample_rate=self.sample_rate,
                     num_channels=1,
                     context_id=context_id,
@@ -625,9 +613,6 @@ class RimeTTSService(WebsocketTTSService):
             Frame: Audio frames containing the synthesized speech.
         """
         try:
-            if not self._websocket or self._websocket.state is State.CLOSED:
-                await self._connect()
-
             try:
                 if not self.audio_context_available(context_id):
                     await self.create_audio_context(context_id)
@@ -730,7 +715,7 @@ class RimeHttpTTSService(TTSService):
         default_settings = self.Settings(
             model="coda",
             voice=None,
-            language="eng",
+            language=Language.EN,
             segment=None,
             speedAlpha=None,
             reduceLatency=None,
@@ -833,6 +818,8 @@ class RimeHttpTTSService(TTSService):
             payload["speedAlpha"] = self._settings.speedAlpha
         if self._settings.inlineSpeedAlpha is not None:
             payload["inlineSpeedAlpha"] = self._settings.inlineSpeedAlpha
+        if self._settings.timeScaleFactor is not None:
+            payload["timeScaleFactor"] = self._settings.timeScaleFactor
 
         if self._settings.model == "coda":
             if self._settings.repetition_penalty is not None:
@@ -841,8 +828,6 @@ class RimeHttpTTSService(TTSService):
                 payload["temperature"] = self._settings.temperature
             if self._settings.top_p is not None:
                 payload["top_p"] = self._settings.top_p
-            if self._settings.timeScaleFactor is not None:
-                payload["timeScaleFactor"] = self._settings.timeScaleFactor
         else:  # mistv2/mist
             if self._settings.reduceLatency is not None:
                 payload["reduceLatency"] = self._settings.reduceLatency
@@ -850,6 +835,8 @@ class RimeHttpTTSService(TTSService):
                 payload["pauseBetweenBrackets"] = self._settings.pauseBetweenBrackets
             if self._settings.phonemizeBetweenBrackets is not None:
                 payload["phonemizeBetweenBrackets"] = self._settings.phonemizeBetweenBrackets
+            if self._settings.noTextNormalization is not None:
+                payload["noTextNormalization"] = self._settings.noTextNormalization
 
         try:
             async with self._session.post(
@@ -1072,8 +1059,8 @@ class RimeNonJsonTTSService(InterruptibleTTSService):
         await super()._connect()
 
         await self._connect_websocket()
-        if self._websocket and not self._receive_task:
-            self._receive_task = self.create_task(self._receive_task_handler(self._report_error))
+        if self._websocket:
+            self._start_receive_task()
 
     async def _disconnect(self):
         """Close WebSocket connection and clean up tasks."""
@@ -1180,8 +1167,6 @@ class RimeNonJsonTTSService(InterruptibleTTSService):
             Frame: Audio frames containing the synthesized speech.
         """
         try:
-            if not self._websocket or self._websocket.state is State.CLOSED:
-                await self._connect()
             try:
                 # Send bare text (not JSON)
                 await self._get_websocket().send(text)
